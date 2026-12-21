@@ -1,0 +1,46 @@
+# Fork only, not for upstream: the mod's host tests (with the sanitisers) and its pack, on Linux, for any branch,
+# against a tinkerglass commit. Upstream's ci.yml only builds, against an older tinkerglass.
+#   gh workflow run host-test.yml -R LeoArs06/tinkerglass-mod-backpack -f ref=<branch>
+name: Host tests (fork)
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: branch or commit of the mod
+        required: true
+      platform:
+        description: tinkerglass commit
+        default: 8a8686f282c089e816d9dfa0ae4c3e485abd0ec9
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: tinkerglass-org/tinkerglass
+          ref: ${{ inputs.platform }}
+          path: platform
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          path: platform/mods/backpack
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.23.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: pnpm install --frozen-lockfile
+        working-directory: platform
+      - name: Host tests, with the sanitisers
+        working-directory: platform
+        env:
+          TG_ASAN: "1"
+        run: pnpm exec tsx --test --test-force-exit --import=./host/leftovers.ts mods/backpack/test/backpack.test.ts
+      - name: Pack
+        working-directory: platform
+        run: pnpm tg dev pack --dir=mods/backpack
