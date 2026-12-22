@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <stdlib.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 
 #define _GNU_SOURCE
 #include "../src/act.c"
+#include "../src/addr.c"
 #include "../src/config.c"
 #include "../src/driver.c"
 #include "../src/espnow.c"
 #include "../src/msg.c"
+#include "../src/netmod.c"
 #include "../src/osd.c"
 #include "../src/owner.c"
 #include "../src/ptr.c"
@@ -111,6 +115,10 @@ static void espnow(void) {
     size_t size;
     CHECK(espnow_body(f, n, uid, &body, &size) && size == len && !memcmp(body, msg, len), "the message in a frame");
     CHECK(!espnow_body(f, n, other, &body, &size), "another sender");
+    /* a radio's backpack and a race timer's (Tx_main.cpp, Timer_main.cpp) send to the UID they send from */
+    memset(f + 4, 0xff, 6);
+    CHECK(!espnow_body(f, n, uid, &body, &size), "to everyone, from the UID: only a bind packet goes so");
+    memcpy(f + 4, uid, 6);
     for (size_t cut = 0; cut < n; cut++) {                  /* exactly sized: the sanitiser sees a read past it */
         uint8_t *part = malloc(cut ? cut : 1);
         memcpy(part, f, cut);
@@ -173,13 +181,13 @@ static void acting(const char *dir) {
     CHECK(!*file(dir, "analog.cmd") && strstr(file(dir, "analog.conf"), "freq_mhz=5806"), "out of the radio's range");
 
     act_record(dir, 1, said, sizeof said);
-    CHECK(!strcmp(file(dir, "rec-toggle"), "on"), "record");
+    CHECK(!strcmp(file(dir, "rec-toggle"), "on") && !strcmp(said, "REC start passed to Analog FPV"), "record: asked, not claimed");
     act_record(dir, 0, said, sizeof said);
-    CHECK(!strcmp(file(dir, "rec-toggle"), "off"), "stop");
+    CHECK(!strcmp(file(dir, "rec-toggle"), "off") && !strcmp(said, "REC stop passed to Analog FPV"), "stop");
     put_file(dir, "rec-toggle", "");
     put_file(dir, "analog.conf", "mode=0\n");
     act_record(dir, 1, said, sizeof said);
-    CHECK(!*file(dir, "rec-toggle"), "analog off records nothing");
+    CHECK(!*file(dir, "rec-toggle") && strstr(said, "analog is off"), "analog off records nothing");
 }
 
 static void radio_rec(void) {
@@ -280,33 +288,115 @@ static void sharing(const char *dir) {
     mkdir(run, 0755);
     mkdir(net, 0755);
     path_of(p, sizeof p, run, TG_BACKPACK_RADIO_LOCK_FILE);
-    CHECK(owner_take(run) == 0 && owner_take(run) == 0, "the lock, taken again");
+    CHECK(owner_take(run, 0) == 0 && owner_take(run, 0) == 0, "the lock, taken again");
     const int other = open(p, O_RDONLY);
     CHECK(other >= 0 && flock(other, LOCK_SH | LOCK_NB), "held: the network mod waits");
     owner_give();
     CHECK(flock(other, LOCK_SH | LOCK_NB) == 0, "given back");
-    CHECK(owner_take(run) == -1, "not while another holds it");
+    CHECK(owner_take(run, 0) == OWNER_HELD, "not while another holds it");
+    CHECK(owner_take("/nowhere", 0) == -1, "nowhere to take it");
     close(other);
-    CHECK(owner_take(run) == 0, "then again");
+    CHECK(owner_take(run, 0) == 0, "then again");
     CHECK(!*file(run, TG_BACKPACK_RADIO_LOCK_FILE), "nothing changed yet");
     CHECK(owner_mark(1) == 0, "marked");
     owner_give();                               /* as a crash: the mark stays */
-    CHECK(*file(run, TG_BACKPACK_RADIO_LOCK_FILE) && owner_take(run) == 0, "the driver is still the copy");
+    CHECK(*file(run, TG_BACKPACK_RADIO_LOCK_FILE) && owner_take(run, 0) == 0, "the driver is still the copy");
     CHECK(owner_mark(0) == 0 && !*file(run, TG_BACKPACK_RADIO_LOCK_FILE), "given back: no mark");
     owner_give();
     CHECK(owner_mark(1) == -1, "not without the lock");
+    CHECK(owner_take(run, 0) == 0 && !owner_marked(), "no mark: not the copy");
+    CHECK(owner_mark(1) == 0 && owner_marked(), "this boot's mark: the copy");
+    CHECK(ftruncate(g_lock, 0) == 0 && pwrite(g_lock, "another boot\n", 13, 0) == 13, "another boot's mark");  /* in the held file */
+    CHECK(!owner_marked(), "another boot's mark: not the copy");
+    owner_mark(0);
+    owner_give();
+
+    /* what giving the radio back needs, beside the lock */
+    owner_record_t r = { .stock = 0, .has_mac = 1, .mac = { 0x40, 0x11, 0x22, 0x33, 0x44, 0x5f } }, back;
+    CHECK(owner_record_save(run, &r) == 0 && owner_record_load(run, &back) == 0, "kept");
+    CHECK(back.stock == 0 && back.has_mac && !memcmp(back.mac, r.mac, 6), "as it was");
+    r.has_mac = 0;
+    r.stock = 1;
+    CHECK(owner_record_save(run, &r) == 0 && owner_record_load(run, &back) == 0 && back.stock == 1 && !back.has_mac, "no address yet");
+    put_file(run, TG_BACKPACK_RADIO_RESTORE_FILE, "boot=another\nstock=0\nmac=401122334455\n");
+    CHECK(owner_record_load(run, &back) == -1 && back.stock == 1 && !back.has_mac, "another boot's: nothing known");
+    owner_record_drop(run);
+    CHECK(owner_record_load(run, &back) == -1, "dropped");
+
+    CHECK(owner_left(1, 0, 0) == LEFT_ALL && owner_left(1, 0, 1) == LEFT_ALL, "nobody has the radio: all of it");
+    CHECK(owner_left(0, 1, 0) == LEFT_INTERFACE, "Network starting on the UID: its address first");
+    CHECK(owner_left(0, 1, 1) == LEFT_WAIT, "Network starting on its own address: not touched");
+    CHECK(owner_left(0, 0, 0) == LEFT_WAIT && owner_left(0, 0, 1) == LEFT_WAIT, "another Wi-Fi runs: later");
+
+    /* the lock waits for a holder that lets go, and only so long */
+    path_of(p, sizeof p, run, TG_BACKPACK_RADIO_LOCK_FILE);
+    const int holder = open(p, O_RDWR);
+    CHECK(flock(holder, LOCK_EX) == 0 && owner_take(run, 60) == OWNER_HELD, "still held after the wait");
+    const pid_t child = fork();
+    if (!child) { usleep(100000); _exit(0); }       /* its copy of the descriptor is the last one */
+    close(holder);
+    CHECK(owner_take(run, 5000) == 0, "let go during the wait");
+    waitpid(child, NULL, 0);
+    owner_give();
 
     path_of(state, sizeof state, net, TG_BACKPACK_RADIO_NETWORK_STATE_FILE);
-    CHECK(!owner_network(run), "no state file: no link");
+    CHECK(!netmod_active(run), "no state file: no link");
     tg_status_self(me, sizeof me);
     snprintf(text, sizeof text, "state=starting\nlink=wifi\n%s", me);
     put_file(net, TG_BACKPACK_RADIO_NETWORK_STATE_FILE, text);
-    CHECK(owner_network(run), "a link coming up, its holder alive");
+    CHECK(netmod_active(run), "a link coming up, its holder alive");
     put_file(net, TG_BACKPACK_RADIO_NETWORK_STATE_FILE, "state=up\npid=1\nstart=1\n");
-    CHECK(!owner_network(run), "what a holder long gone left");
+    CHECK(!netmod_active(run), "what a holder long gone left");
+    /* a state in a format of a later Network: its process says */
+    put_file(net, TG_BACKPACK_RADIO_NETWORK_STATE_FILE, "{\"state\":\"up\"}\n");
+    CHECK(!netmod_active(run), "names no holder, and no network process lives");
+    int ready[2], done[2];
+    CHECK(pipe(ready) == 0 && pipe(done) == 0, "pipes");
+    const pid_t dying = fork();
+    if (!dying) for (;;) pause();
+    const int watched = owner_watch(dying);
+    CHECK(watched >= 0 && !owner_ended(watched, 20), "a process that lives has not ended");
+    kill(dying, SIGKILL);
+    CHECK(owner_ended(watched, 5000), "a killed one ends, before anybody has reaped it");
+    waitpid(dying, NULL, 0);
+    CHECK(owner_watch(dying) < 0, "and then is nobody to watch");
+    close(watched);
+
+    const pid_t named = fork();
+    if (!named) {
+        char c = 0;
+        close(done[1]);
+        prctl(PR_SET_NAME, TG_NETWORK_MOD);
+        if (write(ready[1], &c, 1) == 1 && read(done[0], &c, 1) >= 0) _exit(0);
+        _exit(1);
+    }
+    char c;
+    CHECK(read(ready[0], &c, 1) == 1 && netmod_active(run), "names no holder, but a network process lives");
+
+    /* its lock */
+    path_of(p, sizeof p, net, TG_BACKPACK_RADIO_NETWORK_STATE_FILE ".lock");
+    const int theirs = open(p, O_RDWR | O_CREAT, 0644);
+    CHECK(netmod_hold(run, 0) == 0 && flock(theirs, LOCK_EX | LOCK_NB), "held: Network waits");
+    netmod_release();
+    CHECK(flock(theirs, LOCK_EX | LOCK_NB) == 0 && netmod_hold(run, 40) == -1, "Network in its up or down");
+    close(theirs);
+    CHECK(netmod_hold(run, 0) == 0, "and out of it");
+    netmod_release();
+    unlink(p);
+    CHECK(mkdir(p, 0755) == 0 && netmod_hold(run, 0) == 0, "no such lock any more: nothing to wait for");
+    rmdir(p);
+    path_of(p, sizeof p, dir, "alone");
+    mkdir(p, 0755);
+    path_of(text, sizeof text, p, "backpack");
+    CHECK(netmod_hold(text, 0) == 0 && !netmod_active(text), "no Network");
+    path_of(text, sizeof text, p, TG_NETWORK_MOD);
+    CHECK(access(text, F_OK) != 0, "and nothing created for it");
+    close(done[1]);
+    waitpid(named, NULL, 0);
+
     path_of(p, sizeof p, net, TG_BACKPACK_RADIO_NETWORK_STATE_FILE);
     unlink(p);
-    CHECK(symlink(p, p) == 0 && owner_network(run), "a state that cannot be read is not a free radio");
+    CHECK(symlink(p, p) == 0 && netmod_active(run), "a state that cannot be read is not a free radio");
     unlink(p);
 }
 
@@ -399,6 +489,20 @@ static void ringing(void) {
              (const uint8_t *)&"wxyz"[i], 1);
     CHECK(drain(&r, 4, UID_TEST, got) == 4 && !strcmp(got, "wxyz"), "in the order sent, across the number's wrap");
 
+    /* what is counted, and a frame that lay in a buffer not yet known while a newer one was given out */
+    memset(mem, 0, sizeof mem);
+    CHECK(ring_open(&r, UID_TEST, mem_read, NULL) == 0 && !r.count.heard, "nothing heard yet");
+    land(a, UID_TEST, 4090, (const uint8_t *)"1", 1);
+    CHECK(drain(&r, 1, UID_TEST, got) == 1 && r.count.heard == 1 && !r.count.missed, "the first says nothing about those before");
+    land(a, UID_TEST, 1, (const uint8_t *)"2", 1);
+    CHECK(drain(&r, 1, UID_TEST, got) == 1 && r.count.heard == 2 && r.count.missed == 6, "six are missing, across the wrap");
+    land(far, UID_TEST, 0, (const uint8_t *)"3", 1);
+    CHECK(drain(&r, RING_SWEEP, UID_TEST, got) == 0 && r.count.late == 1 && r.count.missed == 5, "one of them turns up too late: not given out");
+    drain(&r, RING_SWEEP, UID_TEST, got);
+    land(a, UID_TEST, 4090, (const uint8_t *)"4", 1);
+    mem[a - MEM_AT + 29] = 1;                   /* new random bytes: a new frame */
+    CHECK(drain(&r, 1, UID_TEST, got) == 1 && got[0] == '4', "after a while a lower number is a radio that started anew");
+
     CHECK(!mem_outside, "nothing is read outside the buffers");
     mem_dead = 1;
     CHECK(ring_next(&r, f) == -1, "a chip that cannot be read");
@@ -435,6 +539,14 @@ static void patching(const char *dir) {
     CHECK(driver_patch(src, dst, sizeof data - 1, one, 1, err, sizeof err), "a longer file: refused");
     CHECK(driver_patch(src, dst, sizeof data + 1, one, 1, err, sizeof err), "a shorter file: refused");
     CHECK(driver_patch(src, dst, sizeof data, past, 2, err, sizeof err), "an offset past the end: refused");
+
+    /* into an open file, as into the memfd: left at its start for finit_module */
+    const int mem = open(dst, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(mem >= 0 && driver_patch_fd(src, mem, sizeof data, two, 2, err, sizeof err) == 0, "changed into a file descriptor");
+    memset(got, 0, sizeof got);
+    CHECK(mem >= 0 && read(mem, got, sizeof got) == sizeof data && !memcmp(got + 20, "\x1f\x20\x03\xd5", 4), "read from its start");
+    if (mem >= 0) close(mem);
+    unlink(dst);
 }
 
 /* What the goggles send: SET_PTR as ExpressLRS's head trackers build it (tools/elrs_backpack.py of g3-elrs-headtracker,
@@ -442,18 +554,18 @@ static void patching(const char *dir) {
 static void head_tracking(void) {
     static const struct { float yaw, pitch, roll; uint8_t want[15]; } v[] = {
         { 0, 0, 0, { 0x24, 0x58, 0x3c, 0x00, 0x83, 0x03, 0x06, 0x00, 0xdf, 0x03, 0xdf, 0x03, 0xdf, 0x03, 0x33 } },
-        { 10, -5, 0, { 0x24, 0x58, 0x3c, 0x00, 0x83, 0x03, 0x06, 0x00, 0xb3, 0x03, 0xdf, 0x03, 0xc9, 0x03, 0x45 } },
-        { -90, 45, -30, { 0x24, 0x58, 0x3c, 0x00, 0x83, 0x03, 0x06, 0x00, 0x6f, 0x05, 0x5a, 0x03, 0xa7, 0x04, 0x8a } },
-        { 179.5f, -180, 12.25f, { 0x24, 0x58, 0x3c, 0x00, 0x83, 0x03, 0x06, 0x00, 0xc1, 0x00, 0x15, 0x04, 0xbf, 0x00, 0x46 } },
-        { -0.5f, 0.25f, -0.75f, { 0x24, 0x58, 0x3c, 0x00, 0x83, 0x03, 0x06, 0x00, 0xe1, 0x03, 0xdc, 0x03, 0xe0, 0x03, 0xd0 } },
+        { 10, -5, 0, { 0x24, 0x58, 0x3c, 0x00, 0x83, 0x03, 0x06, 0x00, 0x0b, 0x04, 0xdf, 0x03, 0xf5, 0x03, 0x6c } },
+        { -90, 45, -30, { 0x24, 0x58, 0x3c, 0x00, 0x83, 0x03, 0x06, 0x00, 0x4f, 0x02, 0x5a, 0x03, 0x17, 0x03, 0x20 } },
+        { 179.5f, -180, 12.25f, { 0x24, 0x58, 0x3c, 0x00, 0x83, 0x03, 0x06, 0x00, 0xfd, 0x06, 0x15, 0x04, 0x00, 0x07, 0x6e } },
+        { -0.5f, 0.25f, -0.75f, { 0x24, 0x58, 0x3c, 0x00, 0x83, 0x03, 0x06, 0x00, 0xdd, 0x03, 0xdc, 0x03, 0xde, 0x03, 0x12 } },
     };
     for (size_t i = 0; i < sizeof v / sizeof *v; i++) {
         uint8_t got[16];
-        CHECK(ptr_packet(got, v[i].yaw, v[i].pitch, v[i].roll) == 15 && !memcmp(got, v[i].want, 15), "SET_PTR as ExpressLRS sends it");
+        CHECK(ptr_packet(got, v[i].yaw, v[i].pitch, v[i].roll) == 15 && !memcmp(got, v[i].want, 15), "SET_PTR in ExpressLRS's axes (tools/elrs_backpack.py ptr --yaw=-y --pitch=-p)");
     }
     uint8_t a[16], b[16];
     ptr_packet(a, 190, 0, 0);
-    ptr_packet(b, -170, 0, 0);
+    ptr_packet(b, -170, 0, 0);                          /* the same turn either way */
     CHECK(!memcmp(a, b, 15), "past half a turn, the other side");
     CHECK(ptr_wrap(-540) == 180 || ptr_wrap(-540) == -180, "wrapped");
 
@@ -473,14 +585,17 @@ static void head_tracking(void) {
     const size_t n = msg_command(p, MSP_ELRS_REQU_VTX_PKT, &zero, 1);
     CHECK(n == 10 && feed(&s, p, n, &m) == 1 && m.function == MSP_ELRS_REQU_VTX_PKT, "the ask for the cached state");
 
-    /* in a frame from the UID, to everyone, read back by the receiving side */
+    /* in a frame from the UID to the UID, read back by the receiving side */
     static const uint8_t everyone[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
     uint8_t f[RING_FRAME];
-    const size_t len = espnow_frame(f, sizeof f, everyone, UID_TEST, v[1].want, 15);
+    const size_t len = espnow_frame(f, sizeof f, UID_TEST, UID_TEST, v[1].want, 15);
     const uint8_t *body;
     size_t size;
     CHECK(len == 32 + 7 + 15 && espnow_body(f, len, UID_TEST, &body, &size) && size == 15 && !memcmp(body, v[1].want, 15), "an ESP-NOW frame");
+    CHECK(!memcmp(f + 4, UID_TEST, 6), "to the UID: an ESP8285 backpack hears only its peer");
     CHECK(!memcmp(f + 16, UID_TEST, 6), "the BSSID is the UID: cfg80211 lets it out of our AP");
+    CHECK(espnow_frame(f, sizeof f, everyone, UID_TEST, v[1].want, 15) == len && !memcmp(f + 4, everyone, 6) && !memcmp(f + 16, UID_TEST, 6),
+          "the same to everyone, for a radio that takes nothing else");
     CHECK(espnow_frame(f, 40, everyone, UID_TEST, v[1].want, 15) == 0, "too small a buffer: nothing");
 }
 
@@ -517,6 +632,65 @@ static void settings(const char *dir) {
     unlink(path);
 }
 
+/* asks from now on, unanswered: how many go out within an hour, and how many of them to everyone */
+static int asks(addr_t *a, long long *t, int *to_all) {
+    int n = 0, bc;
+    *to_all = 0;
+    for (const long long end = *t + 3600000; *t < end; *t += 50)
+        if (addr_probe(a, *t, &bc)) { n++; *to_all += bc; }
+    return n;
+}
+
+/* The way to the radio's backpack: asks at the start and when the way comes to matter, none once one is answered */
+static void addressing(const char *dir) {
+    addr_t a;
+    int bc = -1, to_all;
+    long long t = 1000;
+    addr_start(&a, 0, t);
+    CHECK(addr_probe(&a, t, &bc) == 1 && bc == 0, "the first ask goes to the UID");
+    CHECK(addr_probe(&a, t + 100, &bc) == 0, "one ask at a time");
+    CHECK(addr_heard(&a, t + 100) == 1 && a.confirmed && !a.broadcast, "answered: to the UID");
+    CHECK(addr_heard(&a, t + 200) == 0, "a message nobody asked for says nothing");
+    CHECK(asks(&a, &t, &to_all) == 0, "and no ask after an answer, as a VRx");
+
+    addr_kick(&a, t);
+    CHECK(addr_probe(&a, t, &bc) == 1 && bc == 0, "the HT switch going on asks again");
+    CHECK(addr_heard(&a, t + 10) == 0 && a.confirmed, "still the same way: nothing new");
+    CHECK(asks(&a, &t, &to_all) == 0, "and quiet again");
+
+    /* one lost answer does not move a radio that takes both ways away from the UID */
+    addr_kick(&a, t);
+    addr_probe(&a, t, &bc);
+    CHECK(addr_probe(&a, t + TG_BACKPACK_ADDR_WAIT_MS, &bc) == 0 && a.confirmed && !a.broadcast, "unanswered: the way stays");
+    CHECK(addr_heard(&a, t + TG_BACKPACK_ADDR_WAIT_MS + 1) == 0, "an answer after the wait is not one");
+    t += TG_BACKPACK_ADDR_PROBE_MS;
+    CHECK(addr_probe(&a, t, &bc) == 1 && bc == 0, "the UID once more, a second later");
+    CHECK(addr_probe(&a, t + TG_BACKPACK_ADDR_PROBE_MS - 1, &bc) == 0, "not sooner");
+    t += TG_BACKPACK_ADDR_PROBE_MS;
+    CHECK(addr_probe(&a, t, &bc) == 1 && bc == 1 && !a.broadcast, "then everyone, while frames go on to the UID");
+    CHECK(addr_heard(&a, t + 10) == 1 && a.confirmed && a.broadcast, "answered: to everyone from now");
+
+    addr_kick(&a, t + 20);
+    CHECK(addr_probe(&a, t + 20, &bc) == 1 && bc == 0 && a.broadcast, "next time the UID is asked first again");
+    CHECK(addr_heard(&a, t + 30) == 1 && !a.broadcast, "and taken back once it answers");
+
+    addr_start(&a, 1, t);
+    CHECK(asks(&a, &t, &to_all) == TG_BACKPACK_ADDR_PROBES && to_all == TG_BACKPACK_ADDR_PROBES / 3, "no radio: so many asks, then it waits, as a VRx does");
+    CHECK(a.broadcast && !a.confirmed, "in the way remembered");
+    addr_kick(&a, t);
+    CHECK(addr_probe(&a, t, &bc) == 1, "the HT switch going on asks at once");
+    addr_kick(&a, t + 10);
+    CHECK(addr_probe(&a, t + 11, &bc) == 0, "never two asks at a time");
+
+    char path[300];
+    snprintf(path, sizeof path, "%s/addressing", dir);
+    const uint8_t uid[6] = { 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc }, other[6] = { 2, 0, 0, 0, 0, 1 };
+    CHECK(addr_load(path, uid) == -1, "nothing remembered");
+    CHECK(addr_save(path, uid, 1) == 0 && addr_load(path, uid) == 1, "everyone, remembered");
+    CHECK(addr_save(path, uid, 0) == 0 && addr_load(path, uid) == 0, "the UID, remembered");
+    CHECK(addr_load(path, other) == -1, "another radio's is not ours");
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
     parsing();
@@ -528,6 +702,7 @@ int main(int argc, char **argv) {
     patching(argv[1]);
     ringing();
     head_tracking();
+    addressing(argv[1]);
     settings(argv[1]);
     return failed;
 }
